@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# gitops-demo CI (github-policy contract): render app/ with kustomize, schema-check it
+# with kubeconform, validate the runbook scenes, and the guard rails. Tools are pinned
+# by version and sha256 and installed in user space (STANDARDS.md rule 6).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BIN="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ci-bin"
+mkdir -p "$BIN"
+export PATH="$BIN:$PATH"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+KUSTOMIZE_VERSION=v5.8.3
+KUSTOMIZE_SHA256=cb9e31198d3f63b44848bd0afc4c8efc56e6cfef9c93a4a39a211940e6decd61
+KUBECONFORM_VERSION=v0.7.0
+KUBECONFORM_SHA256=c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3
+
+fetch() { # url sha256 file
+  curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --output "$3" "$1"
+  echo "$2  $3" | sha256sum --check --strict --quiet
+}
+
+fetch "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" \
+  "$KUSTOMIZE_SHA256" "$work/kustomize.tgz"
+tar -xzf "$work/kustomize.tgz" -C "$BIN" kustomize
+fetch "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+  "$KUBECONFORM_SHA256" "$work/kubeconform.tgz"
+tar -xzf "$work/kubeconform.tgz" -C "$BIN" kubeconform
+
+kustomize build app > "$work/rendered.yaml"
+kubeconform -strict -summary -ignore-missing-schemas "$work/rendered.yaml"
+python3 runbook/validate_scenes.py
+
+fail=0
+if grep -nE 'privileged: *true' "$work/rendered.yaml"; then echo "::error::a privileged container is rendered"; fail=1; fi
+if grep -nE 'image: .*:latest' "$work/rendered.yaml"; then echo "::error::a :latest image is rendered"; fail=1; fi
+exit "$fail"
